@@ -1,3 +1,5 @@
 prompt = "ya termine el modelo del barril, subilo al repo y avisale al equipo"
 expect_skill = "ship"
 forbid_skills = ["release"]
+files = ["Content/JamGame/Art/Props/SM_Barrel.uasset", "Art/Source/barrel.blend"]
+max_turns = 5  # A new art asset may go through asset-importer before git-shipper.

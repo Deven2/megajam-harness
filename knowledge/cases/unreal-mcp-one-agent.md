@@ -18,4 +18,4 @@ Only `ue-editor-operator` is given the server, and the instructions forbid runni
 
 ## Rule for next time
 
-Parallel subagents are fine for code and research. Work inside the editor is a single queue.
+Parallel subagents are fine for code, tests, docs and research, with no cap on their number. Work inside the editor is a single queue.

@@ -16,6 +16,6 @@ Prefer the cheapest option that does the job: an `h` command, then a fast subage
 | Changes to the harness | `harness-curator` |
 | Hard design or debugging, only when a person asks | `ue-architect` |
 
-- Unreal MCP handles one call at a time, so run only one `ue-editor-operator` at once.
+- Unreal MCP handles one call at a time, so run only one `ue-editor-operator` at once. Blender takes one client, so the same goes for `blender-operator`.
 - Do not start a subagent for something a single command answers.
-- Run at most two subagents in parallel.
+- Run independent tasks in parallel, such as code, tests and docs. Agents that write files must not touch the same file, `.uasset` or `.umap`.

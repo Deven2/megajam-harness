@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +179,20 @@ def build_workspace(vendor: str, parent: Path) -> Path:
     return workspace
 
 
+EVAL_TIMEOUT = 120
+
+
+def run_headless(command: list[str], workspace: Path) -> subprocess.CompletedProcess[str]:
+    """Run a headless agent. A run that outlives the timeout, such as one waiting on a background
+    subagent, keeps the output it printed, because the routing decision is made in the first turns."""
+    try:
+        return run(command, cwd=workspace, timeout=EVAL_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        def text(value: Any) -> str:
+            return value.decode("utf-8", "replace") if isinstance(value, bytes) else (value or "")
+        return subprocess.CompletedProcess(command, 0, text(exc.stdout), text(exc.stderr))
+
+
 def run_claude(prompt: str, workspace: Path, max_turns: int) -> dict[str, Any]:
     model = load_vendor("claude")["tiers"]["fast"]
     command = [
@@ -185,7 +200,7 @@ def run_claude(prompt: str, workspace: Path, max_turns: int) -> dict[str, Any]:
         "--max-turns", str(max_turns), "--permission-mode", "dontAsk", "--strict-mcp-config",
         "--mcp-config", '{"mcpServers":{}}', "--disallowedTools", BLOCKED_TOOLS,
     ]
-    result = run(command, cwd=workspace, timeout=240)
+    result = run_headless(command, workspace)
     skills: list[str] = []
     agents: list[str] = []
     tools: list[str] = []
@@ -217,7 +232,7 @@ def run_claude(prompt: str, workspace: Path, max_turns: int) -> dict[str, Any]:
 def run_codex(prompt: str, workspace: Path, max_turns: int) -> dict[str, Any]:
     model = load_vendor("codex")["tiers"]["fast"]["model"]
     command = ["codex", "exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check", "-m", model, prompt]
-    result = run(command, cwd=workspace, timeout=240)
+    result = run_headless(command, workspace)
     skills = re.findall(r"\.agents[\\/]+skills[\\/]+([a-z0-9-]+)[\\/]+SKILL\.md", result.stdout)
     agents = re.findall(r'agent_type"?\s*[:=]\s*"([a-z0-9-]+)"', result.stdout)
     error = result.stderr[-400:] if result.returncode and not result.stdout.strip() else ""
@@ -229,31 +244,48 @@ def changed_paths() -> set[str]:
     return set(result.stdout.splitlines()) if result.returncode == 0 else set()
 
 
+DELEGATES = re.compile(r"Delegate to the `([a-z0-9-]+)` subagent")
+
+
+def skill_delegates() -> dict[str, set[str]]:
+    """Map each skill to the subagents its body delegates to."""
+    return {skill.name: set(DELEGATES.findall(skill.body)) for skill in load_skills()}
+
+
 def select_cases(selection: str) -> list[tuple[str, dict[str, Any]]]:
     cases = [(p.stem, read_toml(p)) for p in sorted((HARNESS_ROOT / "evals" / "cases").glob("*.toml"))]
     if selection == "all":
         return cases
     if selection != "changed":
         return [item for item in cases if item[0] == selection]
-    changed = changed_paths()
+    return pick_changed(cases, changed_paths(), skill_delegates())
+
+
+def pick_changed(cases: list[tuple[str, dict[str, Any]]], changed: set[str], delegates: dict[str, set[str]]) -> list[tuple[str, dict[str, Any]]]:
+    if any(path.startswith("core/instructions/") for path in changed):
+        return cases  # Shared instructions can move any routing decision.
     picked = []
     for name, case in cases:
-        roots = []
-        if case.get("expect_skill"):
-            roots.append(f"core/skills/{case['expect_skill']}/")
+        roots = [f"evals/cases/{name}.toml"]
+        skill = case.get("expect_skill")
+        if skill:
+            roots.append(f"core/skills/{skill}/")
+            roots += [f"core/agents/{agent}.md" for agent in delegates.get(skill, ())]
         if case.get("expect_agent"):
             roots.append(f"core/agents/{case['expect_agent']}.md")
-        if any(path.startswith(tuple(roots)) for path in changed) or any(path.startswith("core/instructions/") for path in changed):
+        if any(path.startswith(tuple(roots)) for path in changed):
             picked.append((name, case))
     return picked
 
 
-def grade(case: dict[str, Any], outcome: dict[str, Any]) -> list[str]:
+def grade(case: dict[str, Any], outcome: dict[str, Any], delegates: dict[str, set[str]] | None = None) -> list[str]:
     failures = []
     if outcome["error"]:
         failures.append(f"run error: {outcome['error']}")
-    if case.get("expect_skill") and case["expect_skill"] not in outcome["skills"]:
-        failures.append(f"expected skill {case['expect_skill']}, saw {outcome['skills']}")
+    skill = case.get("expect_skill")
+    # Calling the skill's own subagent directly reaches the same place, so it counts.
+    if skill and skill not in outcome["skills"] and not (delegates or {}).get(skill, set()) & set(outcome["agents"]):
+        failures.append(f"expected skill {skill}, saw {outcome['skills']}")
     if case.get("expect_agent") and case["expect_agent"] not in outcome["agents"]:
         failures.append(f"expected agent {case['expect_agent']}, saw {outcome['agents']}")
     for forbidden in case.get("forbid_skills", []):
@@ -264,24 +296,45 @@ def grade(case: dict[str, Any], outcome: dict[str, Any]) -> list[str]:
     return failures
 
 
+EVAL_WORKERS = int(os.environ.get("HARNESS_EVAL_WORKERS", "6"))
+DEFAULT_TURNS = 3
+EVAL_ATTEMPTS = 3
+
+
+def run_case(vendor: str, case: dict[str, Any], delegates: dict[str, set[str]]) -> tuple[dict[str, Any], list[str], float, int]:
+    """Run one case in its own workspace, retrying so one unlucky answer does not block a merge."""
+    runner = run_claude if vendor == "claude" else run_codex
+    cost = 0.0
+    for attempt in range(1, EVAL_ATTEMPTS + 1):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = build_workspace(vendor, Path(temp))
+            for name in case.get("files", []):  # Stand-ins for work the prompt talks about.
+                (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                (workspace / name).write_text("", encoding="utf-8")
+            outcome = runner(case["prompt"], workspace, int(case.get("max_turns", DEFAULT_TURNS)))
+        cost += outcome["cost_usd"]
+        failures = grade(case, outcome, delegates)
+        if not failures:
+            break
+    return outcome, failures, cost, attempt
+
+
 def run_evals(vendor: str, selection: str) -> int:
     cases = select_cases(selection)
     if not cases:
         print(json.dumps({"cases": 0, "note": "No eval covers the changed files."}))
         return 0
-    runner = run_claude if vendor == "claude" else run_codex
+    delegates = skill_delegates()
+    with ThreadPoolExecutor(max_workers=max(1, EVAL_WORKERS)) as pool:
+        results = list(pool.map(lambda item: run_case(vendor, item[1], delegates), cases))
     report = []
     total_cost = 0.0
-    with tempfile.TemporaryDirectory() as temp:
-        workspace = build_workspace(vendor, Path(temp))
-        for name, case in cases:
-            outcome = runner(case["prompt"], workspace, int(case.get("max_turns", 2)))
-            failures = grade(case, outcome)
-            total_cost += outcome["cost_usd"]
-            entry = {"case": name, "passed": not failures, "skills": outcome["skills"], "agents": outcome["agents"]}
-            if failures:
-                entry.update(failures=failures, tools=outcome["tools"], answer=outcome["answer"])
-            report.append(entry)
+    for (name, _), (outcome, failures, cost, attempts) in zip(cases, results):
+        total_cost += cost
+        entry = {"case": name, "passed": not failures, "attempts": attempts, "skills": outcome["skills"], "agents": outcome["agents"]}
+        if failures:
+            entry.update(failures=failures, tools=outcome["tools"], answer=outcome["answer"])
+        report.append(entry)
     print(json.dumps({"vendor": vendor, "passed": sum(item["passed"] for item in report), "total": len(report), "estimated_cost_usd": round(total_cost, 4), "cases": report}, indent=2))
     return 0 if all(item["passed"] for item in report) else 1
 

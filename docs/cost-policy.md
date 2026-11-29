@@ -13,7 +13,7 @@ Two teammates are on Claude Pro, which has a five-hour session limit and a weekl
 
 - Claude Code's main session runs on `sonnet`, set by the harness.
 - Subagents cannot spawn more subagents.
-- At most two subagents run in parallel.
+- Independent subagents run in parallel. Only one `ue-editor-operator` and one `blender-operator` at a time, and no two agents write the same file.
 - `ue-test-runner` reports summaries so logs never enter the main context.
 - MCP tools for Unreal and Blender live only inside their subagents on Claude Code.
 
