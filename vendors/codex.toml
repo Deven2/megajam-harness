@@ -2,7 +2,7 @@
 # parent session, so permissions live in the guard hook and the `h` commands.
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
-max_concurrent_subagents = 2
+max_concurrent_subagents = 16
 
 [tiers.fast]
 model = "gpt-6-luna"
